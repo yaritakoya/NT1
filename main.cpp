@@ -24,7 +24,12 @@ constexpr int kMaxPlayers = 128;
 constexpr int kPlayerWireSize = kFieldSize * 3;
 constexpr int kPlayerRadius = 16;
 constexpr unsigned int kPlayerColor = 0x55BD79FF;
+constexpr unsigned int kSelfColor = 0xFFAB40FF;
 constexpr unsigned int kBackgroundColor = 0x5B87B3FF;
+constexpr std::uint16_t kMoveUp = 1 << 0;
+constexpr std::uint16_t kMoveDown = 1 << 1;
+constexpr std::uint16_t kMoveLeft = 1 << 2;
+constexpr std::uint16_t kMoveRight = 1 << 3;
 
 enum class MessageType : std::uint16_t {
 	Text = 1,
@@ -32,6 +37,7 @@ enum class MessageType : std::uint16_t {
 	JoinRequest = 3,
 	WorldState = 4,
 	Disconnect = 5,
+	PlayerInput = 6,
 };
 
 static_assert(kFieldSize == 2 && sizeof(MessageType) == 2);
@@ -51,6 +57,8 @@ struct TcpState {
 	char receiveFrame[kFrameCapacity]{};
 	std::vector<PlayerState> players;
 	std::uint64_t gameLoop = 0;
+	std::uint16_t playerId = 0;
+	bool hasPlayerId = false;
 	const char* result = "Ready";
 	const char* errorStage = nullptr;
 	int errorCode = 0;
@@ -80,6 +88,8 @@ void SetError(TcpState& state, const char* stage, int code) {
 bool CloseSocket(TcpState& state) {
 	state.connected = false;
 	state.players.clear();
+	state.playerId = 0;
+	state.hasPlayerId = false;
 	if (state.clientSocket != INVALID_SOCKET) {
 		if (closesocket(state.clientSocket) == SOCKET_ERROR) {
 			const int closeError = WSAGetLastError();
@@ -127,6 +137,8 @@ void Connect(TcpState& state, const UiInput& input) {
 	ClearError(state);
 	state.sentBytes = 0;
 	state.receivedBytes = 0;
+	state.playerId = 0;
+	state.hasPlayerId = false;
 	state.result = "Connecting...";
 
 	addrinfo hints{};
@@ -238,6 +250,26 @@ bool ApplyWorldState(TcpState& state, const char* payload, int payloadSize) {
 	return true;
 }
 
+std::uint16_t ReadPlayerInput() {
+	std::uint16_t input = 0;
+	if (Novice::CheckHitKey(DIK_W)) input |= kMoveUp;
+	if (Novice::CheckHitKey(DIK_S)) input |= kMoveDown;
+	if (Novice::CheckHitKey(DIK_A)) input |= kMoveLeft;
+	if (Novice::CheckHitKey(DIK_D)) input |= kMoveRight;
+	return input;
+}
+
+bool SendPlayerInput(TcpState& state) {
+	const std::uint16_t payloadSize = sizeof(std::uint16_t);
+	const MessageType type = MessageType::PlayerInput;
+	const std::uint16_t input = ReadPlayerInput();
+	char frame[kHeaderSize + sizeof(input)]{};
+	std::memcpy(frame, &payloadSize, kFieldSize);
+	std::memcpy(frame + kFieldSize, &type, kFieldSize);
+	std::memcpy(frame + kHeaderSize, &input, sizeof(input));
+	return SendAll(state, frame, static_cast<int>(sizeof(frame)));
+}
+
 void ReceiveAndApply(TcpState& state) {
 	if (!state.connected) {
 		return;
@@ -255,6 +287,14 @@ void ReceiveAndApply(TcpState& state) {
 	if (type == MessageType::Disconnect) {
 		state.result = "Server requested disconnect";
 		CloseSocket(state);
+	} else if (type == MessageType::AssignPlayerId) {
+		if (payloadSize == sizeof(state.playerId)) {
+			std::memcpy(&state.playerId, state.receiveFrame + kHeaderSize, sizeof(state.playerId));
+			state.hasPlayerId = true;
+			state.result = "Player ID assigned";
+		} else {
+			state.result = "Invalid AssignPlayerId";
+		}
 	} else if (type == MessageType::WorldState) {
 		if (!ApplyWorldState(state, state.receiveFrame + kHeaderSize, payloadSize)) {
 			state.result = "Invalid WorldState: ignored";
@@ -264,16 +304,21 @@ void ReceiveAndApply(TcpState& state) {
 }
 
 void Update(TcpState& state, const UiInput& input, const UiActions& actions) {
-	if (state.connected) {
-		++state.gameLoop;
-	}
 	if (actions.disconnect) {
 		Disconnect(state);
 	} else if (actions.connect) {
 		Connect(state, input);
 	}
-	// blocking recvで1フレームずつ受信する。サーバーの更新間隔に合わせ画面も更新される。
-	ReceiveAndApply(state);
+	if (state.connected) {
+		++state.gameLoop;
+		if (!SendPlayerInput(state)) {
+			state.result = "PlayerInput send failed";
+			CloseSocket(state);
+			return;
+		}
+		// blocking recvで1フレームずつ受信する。サーバー更新間隔に合わせ画面も更新される。
+		ReceiveAndApply(state);
+	}
 }
 } // namespace TcpSystem
 
@@ -301,8 +346,10 @@ UiActions DrawConnectionWindow(UiInput& input, const TcpState& state) {
 		ImGui::EndDisabled();
 		ImGui::SameLine();
 		ImGui::Text("Status: %s", state.connected ? "Connected" : "Not connected");
-		ImGui::Text("Game loop: %llu   Players: %u   %s",
+		ImGui::Text("WASD: move   Game loop: %llu   Player ID: %s%u   Players: %u   %s",
 		            static_cast<unsigned long long>(state.gameLoop),
+		            state.hasPlayerId ? "" : "-",
+		            static_cast<unsigned int>(state.playerId),
 		            static_cast<unsigned int>(state.players.size()), state.result);
 		if (state.errorStage != nullptr) {
 			ImGui::Text("Error: %s (%d)", state.errorStage, state.errorCode);
@@ -313,10 +360,16 @@ UiActions DrawConnectionWindow(UiInput& input, const TcpState& state) {
 	return actions;
 }
 
-void DrawPlayers(const std::vector<PlayerState>& players) {
-	for (const PlayerState& player : players) {
-		Novice::DrawEllipse(player.x, player.y, kPlayerRadius, kPlayerRadius,
-		                    0.0f, kPlayerColor, kFillModeSolid);
+void DrawPlayers(const TcpState& state) {
+	const int ringRadius = kPlayerRadius + static_cast<int>(state.gameLoop % 120);
+	for (const PlayerState& player : state.players) {
+		const bool isSelf = state.hasPlayerId && player.id == state.playerId;
+		if (isSelf) {
+			Novice::DrawEllipse(player.x, player.y, ringRadius, ringRadius, 0.0f,
+			                    kSelfColor, kFillModeWireFrame);
+		}
+		Novice::DrawEllipse(player.x, player.y, kPlayerRadius, kPlayerRadius, 0.0f,
+		                    isSelf ? kSelfColor : kPlayerColor, kFillModeSolid);
 	}
 }
 } // namespace
@@ -342,7 +395,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 		TcpSystem::Update(state, input, actions);
 		Novice::DrawBox(0, 0, kWindowWidth, kWindowHeight, 0.0f,
 		                kBackgroundColor, kFillModeSolid);
-		DrawPlayers(state.players);
+		DrawPlayers(state);
 		Novice::EndFrame();
 	}
 
